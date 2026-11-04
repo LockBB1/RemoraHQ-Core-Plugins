@@ -80,7 +80,12 @@ New-Item -ItemType Junction `
   -Target '<workspace>\.plugins\RemoraHQ-Core-Plugins'
 ```
 
-Enable the plugin runtime in `<datapath>/config.json`:
+The manual-list example below is only for a new disposable development datapath.
+Do not add `settings.plugins.list` to an existing DB-managed installation: it
+switches the loader's registration source and may exclude registered plugins.
+RemoraHQ uses the [native DB manager workflow](https://github.com/LockBB1/Remora-RMM/blob/main/.setup/PLUGIN-MANAGER-WORKFLOW.md).
+
+For that isolated development installation, enable the runtime in `<datapath>/config.json`:
 
 ```jsonc
 { "settings": { "plugins": { "enabled": true, "list": ["remoraCore"] } } }
