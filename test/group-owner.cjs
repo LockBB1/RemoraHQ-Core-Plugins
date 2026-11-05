@@ -1,40 +1,69 @@
 'use strict';
-const {test}=require('node:test'),assert=require('node:assert/strict');
-const {remoraCore}=require('../remoraCore.js');
-const owner='ugrp/test/old',mesh='mesh/test/group',actor={_id:'user/test/actor',domain:'test',siteadmin:0};
-function fixture({error=false,native=false}={}) {
-  const document={_id:'remoraGroupOwner',type:'remoraGroupOwner',owners:{[mesh]:owner},unrelated:'preserve'},writes=[],calls=[];
-  const plugin=remoraCore({parent:{db:{Get(id,cb){cb(error?Error('unavailable'):null,[document]);},Set(doc){writes.push(doc);}}}});
-  async function request(action,parameters={},sessionOptions={}) {
+const { test } = require('node:test'), assert = require('node:assert/strict');
+const { remoraCore } = require('../remoraCore.js');
+const mesh = 'mesh/test/group', owner = 'ugrp/test/old', next = 'ugrp/test/new';
+function fixture({ visual = true, rights = 0xffffffff, error = false } = {}) {
+  const actor = { _id: 'user/test/actor', domain: 'test', siteadmin: 0 };
+  const legacy = { _id: 'remoraGroupOwner', type: 'remoraGroupOwner', owners: { [mesh]: owner, 'mesh/test/hidden': next }, lastTransfers: { preserve: true } };
+  const store = { remoraGroupOwner: legacy }, writes = [], native = [];
+  const deviceGroup = { _id: mesh, domain: 'test', links: { [owner]: { rights: 0xffffffff }, [actor._id]: { rights } } };
+  const web = { users: { [actor._id]: actor }, meshes: { [mesh]: deviceGroup }, userGroups: { [owner]: { domain: 'test' }, [next]: { domain: 'test' } }, remoraGroupOwnerVisualOnly: visual ? 1 : undefined, GetAllMeshWithRights: () => [deviceGroup], GetMeshRights: () => rights };
+  const plugin = remoraCore({ parent: { webserver: web, db: {
+    Get(id, callback) { callback(error ? Error('unavailable') : null, store[id] ? [structuredClone(store[id])] : []); },
+    GetAllIdsOfType(ids, domain, type, callback) { assert.equal(domain, 'test'); assert.equal(type, 'remoraGroupOwnerLabel'); assert(ids.length <= 256); callback(error ? Error('unavailable') : null, ids.map(id => store[id]).filter(Boolean).map(value => structuredClone(value))); },
+    Set(document, callback) { writes.push(structuredClone(document)); if (!error) store[document._id] = structuredClone(document); callback(error ? Error('unavailable') : null); },
+  } } });
+  async function request(action, parameters = {}, extra = {}) {
     let response;
-    const session={user:actor,send(value){assert.equal(response,undefined,'one reply');response=value;},...sessionOptions};
-    if(native){session.remoraGroupOwnerCapabilities=async()=>1;session.remoraGroupOwnerTransfer=async(command,reply)=>{calls.push({command,actor:session.user});reply({result:'ok',transferVersion:1,meshid:mesh,ownerId:command.ownerId,previousOwner:owner,operationId:command.operationId});};}
-    plugin.serveraction({pluginaction:action,tag:'fixture',responseid:'fixture-response',...parameters},session);
-    await new Promise(resolve=>setImmediate(resolve));
-    assert(response);assert.equal(response.tag,'fixture');assert.equal(response.responseid,'fixture-response');
-    return response;
+    const session = { user: actor, send(value) { assert.equal(response, undefined); response = value; }, remoraGroupOwnerTransfer() { native.push('transfer'); }, remoraGroupOwnerValidate() { native.push('validate'); }, ...extra };
+    plugin.serveraction({ pluginaction: action, tag: 'synthetic', responseid: 'synthetic', ...parameters }, session);
+    await new Promise(resolve => setImmediate(resolve));
+    assert(response); assert.equal(response.tag, 'synthetic'); return response;
   }
-  return {document,writes,calls,request,plugin};
+  return { actor, legacy, store, writes, deviceGroup, web, plugin, request, native };
 }
-test('legacy metadata remains readable and capabilities reflect a live native session',async()=>{
-  for(const native of [false,true]){const f=fixture({native});const r=await f.request('groupOwnerList');assert.equal(r.result,'ok');assert.deepEqual(r.owners,{[mesh]:owner});assert.equal(r.transferVersion,native?1:0);assert.equal(f.writes.length,0);}
+test('legacy visible UG label is retained read-only; hidden meshes and User owners are never guessed', async () => {
+  const f = fixture();
+  assert.deepEqual((await f.request('groupOwnerList')).owners, { [mesh]: owner });
+  f.legacy.owners[mesh] = 'user/test/old';
+  assert.deepEqual((await f.request('groupOwnerList')).owners, {});
+  assert.equal(f.writes.length, 0);
 });
-test('all legacy owner writes including clear are rejected without DB writes or native delegation',async()=>{
-  const f=fixture({native:true});for(const ugrpId of [owner,null,'']){const r=await f.request('groupOwnerSet',{groupId:mesh,ugrpId},{user:{...actor,siteadmin:0xffffffff}});assert.equal(r.error,'owner_client_upgrade_required');}assert.equal(f.writes.length,0);assert.equal(f.calls.length,0);assert.equal(f.document.owners[mesh],owner);
+test('visual set/clear only writes per-mesh labels and a tombstone permanently suppresses legacy fallback', async () => {
+  const f = fixture(), before = structuredClone(f.deviceGroup), legacy = structuredClone(f.legacy);
+  for (const id of [next, null]) {
+    const result = await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: id, userid: 'user/test/spoof' });
+    assert.equal(result.result, 'ok'); assert.equal(result.ownerId, id);
+    assert.deepEqual((await f.request('groupOwnerList')).owners, id ? { [mesh]: id } : {});
+  }
+  assert.deepEqual(f.deviceGroup, before); assert.deepEqual(f.legacy, legacy); assert.deepEqual(f.native, []);
+  assert(f.writes.every(doc => doc.type === 'remoraGroupOwnerLabel' && doc._id === 'remoraGroupOwnerLabel:' + mesh));
 });
-test('new writes preserve the authenticated actor and delegate only the bounded transfer arguments',async()=>{
-  const f=fixture({native:true}),operationId='a'.repeat(32),ownerId='user/test/new';
-  const r=await f.request('groupOwnerSet',{groupId:mesh,ownerId,expectedOwner:owner,operationId,userid:'user/test/spoof'});
-  assert.equal(r.result,'ok');assert.deepEqual(f.calls[0],{actor,command:{meshid:mesh,ownerId,expectedOwner:owner,operationId}});assert.equal(f.writes.length,0);assert.equal(f.plugin.groupOwnerTransferProtocol,1);
+test('old transfer setters/preflight never delegate and expose no transfer capability even with old native hooks', async () => {
+  const f = fixture();
+  for (const action of ['groupOwnerSet', 'groupOwnerValidate']) assert.equal((await f.request(action, { groupId: mesh, ownerId: next, expectedOwner: owner, operationId: 'a'.repeat(32) })).error, 'owner_client_upgrade_required');
+  assert.equal(f.plugin.groupOwnerTransferProtocol, 0); assert.equal((await f.request('groupOwnerList')).transferVersion, 0);
+  assert.deepEqual(f.native, []); assert.equal(f.writes.length, 0);
 });
-test('old native runtime and failed owner reads fail closed',async()=>{
-  const f=fixture();assert.equal((await f.request('groupOwnerSet',{groupId:mesh,ownerId:'user/test/new',expectedOwner:owner,operationId:'a'.repeat(32)})).error,'owner_transactions_unavailable');
-  const bad=fixture({error:true});assert.equal((await bad.request('groupOwnerList')).error,'owner_state_unavailable');assert.equal(bad.writes.length,0);
+test('old native guard keeps labels read-only until the visual successor is loaded', async () => {
+  const f = fixture({ visual: false });
+  assert.equal((await f.request('groupOwnerList')).labelVersion, 0);
+  assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: next })).error, 'owner_native_upgrade_required');
+  assert.equal(f.writes.length, 0);
 });
-
-test('preflight delegates only the exact principal to the authenticated native session',async()=>{
-  const f=fixture({native:true}),ownerId='user/test/new',calls=[];
-  const result=await f.request('groupOwnerValidate',{ownerId,userid:'user/test/spoof',includeDirectory:true},{remoraGroupOwnerValidate:async(command,reply)=>{calls.push(command);reply({result:'ok',ownerId:command.ownerId,validationVersion:1});}});
-  assert.equal(result.result,'ok');assert.deepEqual(calls,[{ownerId}]);assert.equal(f.writes.length,0);
-  const old=fixture();assert.equal((await old.request('groupOwnerValidate',{ownerId})).error,'owner_transactions_unavailable');
+test('native edit-mesh rights, live actor, same-domain visible mesh and exact User Group are required', async () => {
+  for (const rights of [0, 2, 0x20000e]) {
+    const f = fixture({ rights });
+    assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: next })).error, 'forbidden'); assert.equal(f.writes.length, 0);
+  }
+  const f = fixture();
+  for (const id of ['user/test/old', 'ugrp/foreign/team', 'ugrp/test/missing', '', undefined]) assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: id })).result, 'error');
+  delete f.web.users[f.actor._id];
+  assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: next })).error, 'forbidden'); assert.equal(f.writes.length, 0);
+});
+test('failed reads and writes never claim a saved label', async () => {
+  const f = fixture({ error: true });
+  assert.equal((await f.request('groupOwnerList')).error, 'owner_state_unavailable');
+  assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: next })).error, 'owner_state_unavailable');
+  assert.equal(f.store['remoraGroupOwnerLabel:' + mesh], undefined);
 });

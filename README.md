@@ -53,7 +53,7 @@ Server → Client:
   "responseid": "<correlation-id>",
   "result": "ok",
   "pong": true,
-  "version": "0.19.0",
+  "version": "0.20.0",
   "server_time": "2026-05-15T14:00:00.000Z"
 }
 ```
@@ -66,23 +66,33 @@ Legacy stored values remain in the database but are not exposed or accepted by
 the permission API. Terminal Bridge and the matching SPA must also be updated;
 this does not restrict the native MeshCentral relay.
 
-Core 0.19.0 preserves the legacy Owner read map and delegates Owner changes to
-the authenticated native session's transaction mode. Metadata-only `ugrpId`
-writes, including clear, are rejected with `owner_client_upgrade_required`.
-New writes require `ownerId`, `expectedOwner` and a stable operation ID; no
-privileged substitute actor is created. `groupOwnerList.transferVersion` is 1
-only when the loaded native session, DB adapter and Mongo topology support the
-workflow. Old native runtimes return 0 and cannot mutate Owner through this API.
-`groupOwnerValidate` checks one exact principal before creation, within native
-User/User Group visibility, and returns no directory or principal fields.
-The native successor reconciles committed mesh grants and memberships on startup,
-peer reconnect and new transfer generations. This is eventual cache recovery,
-not immediate revocation of existing relay/agent/WebRTC sessions. While MongoDB
-is unavailable the owner-transfer operation fails closed; other native access
-keeps its existing behavior until cache recovery succeeds.
-Use the separate `machine-group-owner` successor and update every writer;
-the historical setup Core snapshot is unchanged. Code rollback does not undo
-committed ownership/grants and must not reactivate a legacy Owner setter.
+Core 0.20.0 retires functional Owner transfers. `groupOwnerSet` and
+`groupOwnerValidate` always refuse; `groupOwnerTransferProtocol` and
+`groupOwnerList.transferVersion` are zero, including with older native hooks.
+The old native transfer checks this capability even for direct `addmeshuser`
+requests. Old Core instances and already running transfers still require a
+coordinated maintenance restart of all writers.
+
+Owner is an optional visual IT User Group label. `groupOwnerLabelSet` accepts
+`groupId` and `ownerId` (same-domain User Group or null), requires native
+EDITMESH on a live same-domain mesh and the `machine-group-owner-visual`
+native successor marker, and writes only `remoraGroupOwnerLabel:<groupId>`.
+The acknowledgement follows DB write and exact label readback. Native grants,
+users, User Groups, legacy metadata and existing sessions are never modified.
+Concurrent changes to the same visual label use ordinary last-write behavior;
+labels of different meshes are separate records.
+
+`groupOwnerList` returns labels only for visible same-domain meshes, in batches
+of at most 256 metadata records. Until a new record exists, legacy User Group
+owners remain visible; legacy User owners remain stored and are not mapped to
+guessed groups. Explicit null is a persistent tombstone suppressing that fallback.
+`labelVersion` is one only with the loaded visual native successor; otherwise
+labels are read-only. Creation without a label does not require the plugin.
+Old Owner grants remain as native permissions; provenance is insufficient to
+automatically revoke them. The old native Owner guard and reconciliation remain
+active until the new exact-profile successor replaces them on every server.
+Code Restore preserves all metadata and grants and can reactivate predecessor
+behavior. Do not downgrade writers without a separate review.
 
 ## Install (development)
 
