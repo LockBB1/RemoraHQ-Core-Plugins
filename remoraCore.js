@@ -1848,7 +1848,7 @@ module.exports.remoraCore = function (parent) {
                             labels.forEach(function (label) { byMesh[label._id] = label; });
                             for (var mesh of batch) {
                                 var record = byMesh['remoraGroupOwnerLabel:' + mesh._id], id = record ? record.ownerId : legacy[mesh._id];
-                                if (record && (record.meshid !== mesh._id || record.type !== 'remoraGroupOwnerLabel' || record.domain !== golActor.domain || (id !== null && (typeof id !== 'string' || !REMORA_UGRP_ID_RE.test(id) || id.split('/')[1] !== golActor.domain)))) { golReply({ result: 'error', error: 'owner_state_unavailable' }); return; }
+                                if (record && (record.meshid !== mesh._id || (record.type != null && record.type !== 'remoraGroupOwnerLabel') || record.domain !== golActor.domain || (id !== null && (typeof id !== 'string' || !REMORA_UGRP_ID_RE.test(id) || id.split('/')[1] !== golActor.domain)))) { golReply({ result: 'error', error: 'owner_state_unavailable' }); return; }
                                 // An explicit null suppresses the legacy UG fallback; legacy User owners are never guessed.
                                 if (typeof id === 'string' && REMORA_UGRP_ID_RE.test(id) && id.split('/')[1] === golActor.domain) owners[mesh._id] = id;
                             }

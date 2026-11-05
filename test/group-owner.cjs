@@ -2,7 +2,7 @@
 const { test } = require('node:test'), assert = require('node:assert/strict');
 const { remoraCore } = require('../remoraCore.js');
 const mesh = 'mesh/test/group', owner = 'ugrp/test/old', next = 'ugrp/test/new';
-function fixture({ visual = true, rights = 0xffffffff, error = false } = {}) {
+function fixture({ visual = true, rights = 0xffffffff, error = false, omitType = false } = {}) {
   const actor = { _id: 'user/test/actor', domain: 'test', siteadmin: 0 };
   const legacy = { _id: 'remoraGroupOwner', type: 'remoraGroupOwner', owners: { [mesh]: owner, 'mesh/test/hidden': next }, lastTransfers: { preserve: true } };
   const store = { remoraGroupOwner: legacy }, writes = [], native = [];
@@ -10,7 +10,7 @@ function fixture({ visual = true, rights = 0xffffffff, error = false } = {}) {
   const web = { users: { [actor._id]: actor }, meshes: { [mesh]: deviceGroup }, userGroups: { [owner]: { domain: 'test' }, [next]: { domain: 'test' } }, remoraGroupOwnerVisualOnly: visual ? 1 : undefined, GetAllMeshWithRights: () => [deviceGroup], GetMeshRights: () => rights };
   const plugin = remoraCore({ parent: { webserver: web, db: {
     Get(id, callback) { callback(error ? Error('unavailable') : null, store[id] ? [structuredClone(store[id])] : []); },
-    GetAllIdsOfType(ids, domain, type, callback) { assert.equal(domain, 'test'); assert.equal(type, 'remoraGroupOwnerLabel'); assert(ids.length <= 256); callback(error ? Error('unavailable') : null, ids.map(id => store[id]).filter(Boolean).map(value => structuredClone(value))); },
+    GetAllIdsOfType(ids, domain, type, callback) { assert.equal(domain, 'test'); assert.equal(type, 'remoraGroupOwnerLabel'); assert(ids.length <= 256); callback(error ? Error('unavailable') : null, ids.map(id => store[id]).filter(Boolean).map(value => { const doc = structuredClone(value); if (omitType) delete doc.type; return doc; })); },
     Set(document, callback) { writes.push(structuredClone(document)); if (!error) store[document._id] = structuredClone(document); callback(error ? Error('unavailable') : null); },
   } } });
   async function request(action, parameters = {}, extra = {}) {
@@ -66,4 +66,11 @@ test('failed reads and writes never claim a saved label', async () => {
   assert.equal((await f.request('groupOwnerList')).error, 'owner_state_unavailable');
   assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: next })).error, 'owner_state_unavailable');
   assert.equal(f.store['remoraGroupOwnerLabel:' + mesh], undefined);
+});
+test('SQLite projections without type preserve visual labels and clear tombstones', async () => {
+  const f = fixture({ omitType: true });
+  assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: next })).result, 'ok');
+  assert.deepEqual((await f.request('groupOwnerList')).owners, { [mesh]: next });
+  assert.equal((await f.request('groupOwnerLabelSet', { groupId: mesh, ownerId: null })).result, 'ok');
+  assert.deepEqual((await f.request('groupOwnerList')).owners, {});
 });
