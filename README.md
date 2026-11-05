@@ -53,7 +53,7 @@ Server → Client:
   "responseid": "<correlation-id>",
   "result": "ok",
   "pong": true,
-  "version": "0.18.0",
+  "version": "0.19.0",
   "server_time": "2026-05-15T14:00:00.000Z"
 }
 ```
@@ -65,6 +65,24 @@ Core 0.18.0 removes `canUseSystemTerminal` from supported permission flags.
 Legacy stored values remain in the database but are not exposed or accepted by
 the permission API. Terminal Bridge and the matching SPA must also be updated;
 this does not restrict the native MeshCentral relay.
+
+Core 0.19.0 preserves the legacy Owner read map and delegates Owner changes to
+the authenticated native session's transaction mode. Metadata-only `ugrpId`
+writes, including clear, are rejected with `owner_client_upgrade_required`.
+New writes require `ownerId`, `expectedOwner` and a stable operation ID; no
+privileged substitute actor is created. `groupOwnerList.transferVersion` is 1
+only when the loaded native session, DB adapter and Mongo topology support the
+workflow. Old native runtimes return 0 and cannot mutate Owner through this API.
+`groupOwnerValidate` checks one exact principal before creation, within native
+User/User Group visibility, and returns no directory or principal fields.
+The native successor reconciles committed mesh grants and memberships on startup,
+peer reconnect and new transfer generations. This is eventual cache recovery,
+not immediate revocation of existing relay/agent/WebRTC sessions. While MongoDB
+is unavailable the owner-transfer operation fails closed; other native access
+keeps its existing behavior until cache recovery succeeds.
+Use the separate `machine-group-owner` successor and update every writer;
+the historical setup Core snapshot is unchanged. Code rollback does not undo
+committed ownership/grants and must not reactivate a legacy Owner setter.
 
 ## Install (development)
 

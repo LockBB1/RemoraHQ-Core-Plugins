@@ -40,7 +40,7 @@ var PLUGIN_SHORT_NAME = 'remoraCore';
 //   (shared per-machine-group folder view). New DB docs remoraGroupMeta:<ugrpId>
 //   and remoraDeviceFolders. No Mesh-patch changes.
 // 0.16.1 — monitor required SPA step-up, Chat, Event Logs and Desktop source anchors.
-var PLUGIN_VERSION = '0.18.0';
+var PLUGIN_VERSION = '0.19.0';
 
 // The cursor is local to this Core process. A different peer/restart requires Refresh.
 async function userEventsPage(command, session, meshServer, cursorKey) {
@@ -606,6 +606,7 @@ module.exports.remoraCore = function (parent) {
     var obj = {};
     obj.parent = parent;
     obj.meshServer = parent.parent;
+    obj.groupOwnerTransferProtocol = 1;
     var userEventsCursorKey = crypto.randomBytes(32);
 
     obj.exports = ['serveraction'];
@@ -1846,23 +1847,41 @@ module.exports.remoraCore = function (parent) {
                     return;
                 }
                 obj.meshServer.db.Get(REMORA_GROUP_OWNER_DOC_ID, function (golErr, golDocs) {
+                    if (golErr) {
+                        session.send({ action: 'plugin', plugin: PLUGIN_SHORT_NAME, pluginaction: 'groupOwnerList', tag: tag, responseid: responseid, result: 'error', error: 'owner_state_unavailable' });
+                        return;
+                    }
                     var owners = (!golErr && golDocs && golDocs.length > 0 && golDocs[0].owners && typeof golDocs[0].owners === 'object') ? golDocs[0].owners : {};
-                    session.send({
+                    var capability = typeof session.remoraGroupOwnerCapabilities === 'function' ? session.remoraGroupOwnerCapabilities() : Promise.resolve(0);
+                    Promise.resolve(capability).catch(function () { return 0; }).then(function (version) { session.send({
                         action: 'plugin', plugin: PLUGIN_SHORT_NAME,
                         pluginaction: 'groupOwnerList',
                         tag: tag, responseid: responseid,
-                        result: 'ok', owners: owners
-                    });
+                        result: 'ok', owners: owners, transferVersion: version === 1 ? 1 : 0
+                    }); });
                 });
                 return;
             }
+            case 'groupOwnerValidate': {
+                var govUser = dbGet && dbGet.user;
+                if (!govUser || typeof session.remoraGroupOwnerValidate !== 'function') {
+                    session.send({ action: 'plugin', plugin: PLUGIN_SHORT_NAME, pluginaction: 'groupOwnerValidate', tag: tag, responseid: responseid, result: 'error', error: 'owner_transactions_unavailable' });
+                    return;
+                }
+                var govSent = false;
+                function govReply(value) {
+                    if (govSent) return;
+                    govSent = true;
+                    session.send(Object.assign({}, value, { action: 'plugin', plugin: PLUGIN_SHORT_NAME, pluginaction: 'groupOwnerValidate', tag: tag, responseid: responseid }));
+                }
+                Promise.resolve(session.remoraGroupOwnerValidate({ ownerId: command.ownerId }, govReply)).catch(function () { govReply({ result: 'error', error: 'owner_state_unavailable' }); });
+                return;
+            }
             case 'groupOwnerSet': {
-                // v0.14.0 (RC-15.M.6). Super-admin-only: set/clear the owner
-                // usergroup of one device group. ugrpId null/absent clears the
-                // owner. The OWNER usergroup is the one allowed to add members to
-                // the group (UI-authority in M.6; server-enforce patch later).
+                // Owner writes are delegated to the authenticated native session;
+                // the old metadata-only setter cannot bypass the rights transition.
                 var gosUser = dbGet && dbGet.user;
-                if (!isSuperAdminUser(gosUser) || !obj.meshServer || !obj.meshServer.db) {
+                if (!gosUser || !obj.meshServer || !obj.meshServer.db) {
                     session.send({
                         action: 'plugin', plugin: PLUGIN_SHORT_NAME,
                         pluginaction: 'groupOwnerSet',
@@ -1871,35 +1890,27 @@ module.exports.remoraCore = function (parent) {
                     });
                     return;
                 }
-                var gosGroup = String(command.groupId || '');
-                var gosHasUgrp = Object.prototype.hasOwnProperty.call(command, 'ugrpId');
-                var gosUgrpRaw = command.ugrpId;
-                var gosClear = !gosHasUgrp || gosUgrpRaw === null || gosUgrpRaw === '';
-                if (!REMORA_MESH_ID_RE.test(gosGroup) || (!gosClear && !REMORA_UGRP_ID_RE.test(String(gosUgrpRaw)))) {
+                if (Object.prototype.hasOwnProperty.call(command, 'ugrpId') || !Object.prototype.hasOwnProperty.call(command, 'expectedOwner') || typeof command.ownerId !== 'string' || typeof command.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(command.operationId)) {
                     session.send({
                         action: 'plugin', plugin: PLUGIN_SHORT_NAME,
                         pluginaction: 'groupOwnerSet',
                         tag: tag, responseid: responseid,
-                        result: 'error', error: 'invalid-input'
+                        result: 'error', error: 'owner_client_upgrade_required'
                     });
                     return;
                 }
-                obj.meshServer.db.Get(REMORA_GROUP_OWNER_DOC_ID, function (gosErr, gosDocs) {
-                    var doc = (!gosErr && gosDocs && gosDocs.length > 0) ? gosDocs[0] : { _id: REMORA_GROUP_OWNER_DOC_ID, type: 'remoraGroupOwner' };
-                    if (!doc.owners || typeof doc.owners !== 'object') doc.owners = {};
-                    if (gosClear) {
-                        delete doc.owners[gosGroup];
-                    } else {
-                        doc.owners[gosGroup] = String(gosUgrpRaw);
-                    }
-                    obj.meshServer.db.Set(doc, function () {
-                        session.send({
-                            action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                            pluginaction: 'groupOwnerSet',
-                            tag: tag, responseid: responseid,
-                            result: 'ok', owners: doc.owners
-                        });
-                    });
+                if (typeof session.remoraGroupOwnerTransfer !== 'function') {
+                    session.send({ action: 'plugin', plugin: PLUGIN_SHORT_NAME, pluginaction: 'groupOwnerSet', tag: tag, responseid: responseid, result: 'error', error: 'owner_transactions_unavailable' });
+                    return;
+                }
+                var gosSent = false;
+                function gosReply(value) {
+                    if (gosSent) return;
+                    gosSent = true;
+                    session.send(Object.assign({}, value, { action: 'plugin', plugin: PLUGIN_SHORT_NAME, pluginaction: 'groupOwnerSet', tag: tag, responseid: responseid }));
+                }
+                Promise.resolve(session.remoraGroupOwnerTransfer({ meshid: command.groupId, ownerId: command.ownerId, expectedOwner: command.expectedOwner, operationId: command.operationId }, gosReply)).catch(function () {
+                    gosReply({ result: 'error', error: 'owner_transaction_unconfirmed' });
                 });
                 return;
             }
