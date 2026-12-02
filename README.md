@@ -53,13 +53,19 @@ Server → Client:
   "responseid": "<correlation-id>",
   "result": "ok",
   "pong": true,
-  "version": "0.20.0",
+  "version": "0.20.1",
   "server_time": "2026-05-15T14:00:00.000Z"
 }
 ```
 
 MeshCentral routes by `command.plugin` to `obj.serveraction(command, dbGet, ws)`.
 Correlation is purely by `tag` / `responseid` on the RemoraHQ side.
+
+Core 0.20.1 scopes User Group metadata and Machine Group folders to the authenticated MeshCentral domain. Metadata is visible to current members and users with `SITERIGHT_USERGROUPS`. Only holders of that site right can write it. Folder reads use native Machine Group visibility. Folder writes require native `MESHRIGHT_EDITMESH`, including inherited grants. The server verifies each assignment against the device's current Machine Group before accepting it and when projecting stored data. Auth checks use current MeshCentral state again after storage I/O.
+
+Each new folder write replaces a single `remoraDeviceFolder:<meshId>` record. Reads fall back to `remoraDeviceFolders` only for groups without a current record. Saving an empty entry suppresses fallback. The old document is left intact. `group-state-unavailable` indicates a failed state lookup. `write-unconfirmed` means Core could not confirm a write it attempted, including storage errors and replacements by concurrent writers before readback. Refresh before retrying an unconfirmed write.
+
+Upgrade Core on all writer nodes together. Old Core versions keep writing the original document and cannot read new records. Rolling back leaves the new records stored and makes the old document visible again. Different Machine Groups can be written independently. Concurrent replacements of the same group still use last-write-wins semantics. Native ACL propagation across peers is governed by MeshCentral and is independent of the folder write.
 
 Core 0.18.0 removes `canUseSystemTerminal` from supported permission flags.
 Legacy stored values remain in the database but are not exposed or accepted by

@@ -40,7 +40,7 @@ var PLUGIN_SHORT_NAME = 'remoraCore';
 //   (shared per-machine-group folder view). New DB docs remoraGroupMeta:<ugrpId>
 //   and remoraDeviceFolders. No Mesh-patch changes.
 // 0.16.1 — monitor required SPA step-up, Chat, Event Logs and Desktop source anchors.
-var PLUGIN_VERSION = '0.20.0';
+var PLUGIN_VERSION = '0.20.1';
 
 // The cursor is local to this Core process. A different peer/restart requires Refresh.
 async function userEventsPage(command, session, meshServer, cursorKey) {
@@ -247,7 +247,6 @@ var REMORA_GROUP_OWNER_DOC_ID = 'remoraGroupOwner';
 // is empty so the middle segment may be blank). Capped to bound the input.
 var REMORA_MESH_ID_RE = /^mesh\/[^/]*\/[^/]{1,256}$/;
 var REMORA_UGRP_ID_RE = /^ugrp\/[^/]*\/[^/]{1,256}$/;
-var REMORA_NODE_ID_RE = /^node\/[^/]*\/[^/]{1,256}$/;
 function isSuperAdminUser(u) { return !!u && u.siteadmin === 0xFFFFFFFF; }
 
 // v0.16.0 (Users Groups redesign, Фаза 2 #88) — extended per-user-group
@@ -257,6 +256,8 @@ function isSuperAdminUser(u) { return !!u && u.siteadmin === 0xFFFFFFFF; }
 // SITERIGHT_USERGROUPS (0x100) = "can manage user groups" — the write gate
 // alongside super-admin.
 var SITERIGHT_USERGROUPS = 0x100;
+var SITERIGHT_LOCKED = 0x20;
+var MESHRIGHT_EDITMESH = 1;
 function groupMetaDocId(ugrpId) { return 'remoraGroupMeta:' + ugrpId; }
 function canManageUserGroupsUser(u) { return isSuperAdminUser(u) || (!!u && ((u.siteadmin || 0) & SITERIGHT_USERGROUPS) !== 0); }
 function clampStr(v, max) { return (typeof v === 'string') ? v.slice(0, max) : ''; }
@@ -292,13 +293,23 @@ function sanitizeGroupMeta(raw) {
     };
 }
 
-// v0.16.0 (#90) — shared device folders. Folders are a per-machine-group view
-// grouping (redesign §8.8 — not Mesh objects). One site-wide doc keyed by mesh:
-// meshes[<meshid>] = { folders:[name], assignments:{ <nodeid>: name } }. Shared
-// so every member of a Users Group sees the same folders (replaces Phase-1
-// localStorage). Read = any signed-in user; write = super OR a user with the
-// mesh in their links (i.e. who can see/manage that machine group).
+// Folder entries are scoped to a native Machine Group. The original shared
+// document is a read-only fallback for groups with no replacement entry.
 var REMORA_DEVICE_FOLDERS_DOC_ID = 'remoraDeviceFolders';
+var REMORA_DEVICE_FOLDER_TYPE = 'remoraDeviceFolder';
+// Native mesh/node keys use modified base64. Some DB adapters interpolate
+// GetAllIdsOfType IDs into SQL, so callers must only pass safe IDs here.
+var REMORA_FOLDER_MESH_ID_RE = /^mesh\/[A-Za-z0-9._-]*\/[A-Za-z0-9.@$+=_-]{1,256}$/;
+var REMORA_FOLDER_NODE_ID_RE = /^node\/[A-Za-z0-9._-]*\/[A-Za-z0-9.@$+=_-]{1,256}$/;
+var REMORA_META_OWNER_ID_RE = /^user\/[^/]*\/[^/]{1,256}$/;
+
+function isRecord(value) { return value != null && typeof value === 'object' && !Array.isArray(value); }
+function isScopedId(id, pattern, domain) {
+    return typeof id === 'string' && pattern.test(id) && id.split('/')[1] === domain;
+}
+function deviceFolderDocId(meshId) { return REMORA_DEVICE_FOLDER_TYPE + ':' + meshId; }
+function isDeviceFolderEntry(value) { return isRecord(value) && Array.isArray(value.folders) && isRecord(value.assignments); }
+
 function sanitizeFolderEntry(raw) {
     var src = (raw && typeof raw === 'object') ? raw : {};
     var folders = [];
@@ -313,11 +324,201 @@ function sanitizeFolderEntry(raw) {
     var keys = Object.keys(rawAssign);
     for (var k = 0; k < keys.length && k < 2000; k++) {
         var nodeId = keys[k];
-        if (!REMORA_NODE_ID_RE.test(nodeId)) continue;
+        if (!REMORA_FOLDER_NODE_ID_RE.test(nodeId)) continue;
         var folder = clampStr(rawAssign[nodeId], 64).trim();
         if (folder.length > 0 && folders.indexOf(folder) !== -1) assignments[nodeId] = folder;
     }
     return { folders: folders, assignments: assignments };
+}
+
+function groupCustomizationError(error) { return { result: 'error', error: error }; }
+
+function groupDbCall(db, method, args) {
+    return new Promise(function (resolve, reject) {
+        db[method].apply(db, args.concat(function (error, docs) {
+            if (error) reject(error); else resolve(docs);
+        }));
+    });
+}
+
+async function getGroupCustomizationDoc(db, id, type) {
+    var docs = await groupDbCall(db, 'Get', [id]);
+    if (!Array.isArray(docs) || docs.length > 1 || (docs.length === 1 && (!docs[0] || docs[0]._id !== id || docs[0].type !== type))) {
+        throw Error('Invalid group customization record');
+    }
+    return docs[0];
+}
+
+async function readGroupCustomizationRows(db, ids, domain, type) {
+    var rows = new Map();
+    for (var start = 0; start < ids.length; start += 256) {
+        var batch = new Set(ids.slice(start, start + 256));
+        var docs = await groupDbCall(db, 'GetAllIdsOfType', [Array.from(batch), domain, type]);
+        if (!Array.isArray(docs)) throw Error('Invalid group customization query');
+        for (var doc of docs) {
+            // SQLite omits type from this projection, but filters on it in SQL.
+            if (!doc || !batch.has(doc._id) || doc.domain !== domain || (doc.type != null && doc.type !== type) || rows.has(doc._id)) {
+                throw Error('Invalid scoped group customization record');
+            }
+            rows.set(doc._id, doc);
+        }
+    }
+    return rows;
+}
+
+function validGroupTarget(target, id, domain) {
+    return !!target && target._id === id && target.domain === domain && target.deleted == null;
+}
+
+async function customizeGroupMeta(command, db, web, domain, currentActor) {
+    var id = command.ugrpId;
+    var write = command.pluginaction === 'groupMetaSet';
+    if (typeof id !== 'string' || !REMORA_UGRP_ID_RE.test(id) || (write && !isRecord(command.meta))) return groupCustomizationError('invalid-input');
+    function allowed() {
+        var actor = currentActor();
+        var group = web.userGroups[id];
+        return actor && isScopedId(id, REMORA_UGRP_ID_RE, domain) && validGroupTarget(group, id, domain) &&
+            (canManageUserGroupsUser(actor) || (!write && actor.links && actor.links[id] != null && group.links && group.links[actor._id] != null));
+    }
+    if (!allowed()) return groupCustomizationError('forbidden');
+    var docId = groupMetaDocId(id);
+    var doc = await getGroupCustomizationDoc(db, docId, 'remoraGroupMeta');
+    if (doc && doc.ugrpId !== id) return groupCustomizationError('group-state-unavailable');
+    if (!allowed()) return groupCustomizationError('forbidden');
+    var meta = sanitizeGroupMeta(write ? command.meta : doc);
+    if (!isScopedId(meta.owner, REMORA_META_OWNER_ID_RE, domain)) meta.owner = null;
+    if (write) {
+        var writeId = crypto.randomBytes(16).toString('hex');
+        var next = Object.assign({}, doc, meta, { _id: docId, type: 'remoraGroupMeta', ugrpId: id, updatedAt: Date.now(), writeId: writeId });
+        try {
+            await groupDbCall(db, 'Set', [next]);
+            if (!allowed()) return groupCustomizationError('write-unconfirmed');
+            doc = await getGroupCustomizationDoc(db, docId, 'remoraGroupMeta');
+            if (!allowed() || !doc || doc.writeId !== writeId) return groupCustomizationError('write-unconfirmed');
+        } catch (_) { return groupCustomizationError('write-unconfirmed'); }
+    }
+    return { result: 'ok', meta: meta };
+}
+
+async function customizeDeviceFolders(command, db, web, domain, currentActor) {
+    var write = command.pluginaction === 'deviceFoldersSet';
+    var meshId = command.meshId;
+    function canUseMesh(actor, id, manage) {
+        var mesh = web.meshes[id];
+        return actor && isScopedId(id, REMORA_FOLDER_MESH_ID_RE, domain) && validGroupTarget(mesh, id, domain) &&
+            (manage ? (web.GetMeshRights(actor, id) & MESHRIGHT_EDITMESH) !== 0 : web.IsMeshViewable(actor, id) === true);
+    }
+    if (typeof web.GetAllMeshIdWithRights !== 'function' || typeof web.IsMeshViewable !== 'function' ||
+        (write && typeof web.GetMeshRights !== 'function')) return groupCustomizationError('group-state-unavailable');
+
+    var writeId;
+    if (write) {
+        if (typeof meshId !== 'string' || !REMORA_MESH_ID_RE.test(meshId) || !Array.isArray(command.folders) || !isRecord(command.assignments)) {
+            return groupCustomizationError('invalid-input');
+        }
+        if (!canUseMesh(currentActor(), meshId, true)) return groupCustomizationError('forbidden');
+        var entry = sanitizeFolderEntry(command);
+        var ids = Object.keys(entry.assignments);
+        if (ids.length !== Object.keys(command.assignments).length || ids.some(function (id) { return !isScopedId(id, REMORA_FOLDER_NODE_ID_RE, domain); })) {
+            return groupCustomizationError('invalid-assignment');
+        }
+        var existing = await getGroupCustomizationDoc(db, deviceFolderDocId(meshId), REMORA_DEVICE_FOLDER_TYPE);
+        if (!canUseMesh(currentActor(), meshId, true)) return groupCustomizationError('forbidden');
+        if (existing && (existing.domain !== domain || existing.meshid !== meshId || !isDeviceFolderEntry(existing))) {
+            return groupCustomizationError('group-state-unavailable');
+        }
+        var nodes = await readGroupCustomizationRows(db, ids, domain, 'node');
+        if (!canUseMesh(currentActor(), meshId, true)) return groupCustomizationError('forbidden');
+        if (ids.some(function (id) { var node = nodes.get(id); return !node || node.meshid !== meshId || node.deleted != null; })) {
+            return groupCustomizationError('invalid-assignment');
+        }
+        writeId = crypto.randomBytes(16).toString('hex');
+        var record = Object.assign({ _id: deviceFolderDocId(meshId), type: REMORA_DEVICE_FOLDER_TYPE, domain: domain, meshid: meshId, writeId: writeId }, entry);
+        try { await groupDbCall(db, 'Set', [record]); }
+        catch (_) { return groupCustomizationError('write-unconfirmed'); }
+    }
+
+    try {
+        var actor = currentActor();
+        if (!actor || (write && !canUseMesh(actor, meshId, true))) return groupCustomizationError(write ? 'write-unconfirmed' : 'forbidden');
+        var visible = web.GetAllMeshIdWithRights(actor).filter(function (id) { return canUseMesh(actor, id, false); });
+        var stored = await readGroupCustomizationRows(db, visible.map(deviceFolderDocId), domain, REMORA_DEVICE_FOLDER_TYPE);
+        if (write) {
+            var saved = stored.get(deviceFolderDocId(meshId));
+            if (!saved || saved.writeId !== writeId) return groupCustomizationError('write-unconfirmed');
+        }
+        var legacy;
+        if (visible.some(function (id) { return !stored.has(deviceFolderDocId(id)); })) {
+            legacy = await getGroupCustomizationDoc(db, REMORA_DEVICE_FOLDERS_DOC_ID, REMORA_DEVICE_FOLDERS_DOC_ID);
+            if (legacy && !isRecord(legacy.meshes)) throw Error('Invalid legacy device folders');
+        }
+        if (legacy) {
+            // A typed lookup cannot distinguish a missing ID from a record with
+            // bad type/domain. Confirm IDs before exposing any legacy value.
+            var fallback = visible.filter(function (id) {
+                return !stored.has(deviceFolderDocId(id)) && Object.prototype.hasOwnProperty.call(legacy.meshes, id);
+            });
+            for (var start = 0; start < fallback.length; start += 32) {
+                await Promise.all(fallback.slice(start, start + 32).map(async function (id) {
+                    var key = deviceFolderDocId(id);
+                    var doc = await getGroupCustomizationDoc(db, key, REMORA_DEVICE_FOLDER_TYPE);
+                    if (doc) stored.set(key, doc);
+                }));
+            }
+        }
+        var meshes = {}, lookup = new Set();
+        for (var id of visible) {
+            var doc = stored.get(deviceFolderDocId(id));
+            var source = doc || (legacy && legacy.meshes[id]);
+            if (source == null) continue;
+            if (!isDeviceFolderEntry(source) || (doc && (doc.meshid !== id || doc.domain !== domain))) throw Error('Invalid device folder entry');
+            var folder = sanitizeFolderEntry(source);
+            if (folder.folders.length === 0) continue;
+            meshes[id] = folder;
+            for (var nodeId of Object.keys(folder.assignments)) {
+                if (isScopedId(nodeId, REMORA_FOLDER_NODE_ID_RE, domain)) lookup.add(nodeId);
+            }
+        }
+        var members = await readGroupCustomizationRows(db, Array.from(lookup), domain, 'node');
+        actor = currentActor();
+        if (!actor || (write && !canUseMesh(actor, meshId, true))) return groupCustomizationError(write ? 'write-unconfirmed' : 'forbidden');
+        for (var id of Object.keys(meshes)) {
+            if (!canUseMesh(actor, id, false)) { delete meshes[id]; continue; }
+            for (var nodeId of Object.keys(meshes[id].assignments)) {
+                var member = members.get(nodeId);
+                if (!member || member.meshid !== id || member.deleted != null) {
+                    if (write && id === meshId) return groupCustomizationError('write-unconfirmed');
+                    delete meshes[id].assignments[nodeId];
+                }
+            }
+        }
+        return { result: 'ok', meshes: meshes };
+    } catch (error) {
+        if (write) return groupCustomizationError('write-unconfirmed');
+        throw error;
+    }
+}
+
+async function groupCustomization(command, session, meshServer) {
+    var user = session.user;
+    var domain = session.domain && session.domain.id;
+    var web = meshServer && meshServer.webserver, db = meshServer && meshServer.db;
+    var metadata = command.pluginaction === 'groupMetaGet' || command.pluginaction === 'groupMetaSet';
+    var write = command.pluginaction === 'groupMetaSet' || command.pluginaction === 'deviceFoldersSet';
+    if (!web || !db || !web.users || !(metadata ? web.userGroups : web.meshes) || typeof db.Get !== 'function' ||
+        (!metadata && typeof db.GetAllIdsOfType !== 'function') || (write && typeof db.Set !== 'function')) {
+        return groupCustomizationError('group-state-unavailable');
+    }
+    if (!user || typeof user._id !== 'string' || typeof domain !== 'string' || user.domain !== domain) return groupCustomizationError('forbidden');
+    var userId = user._id;
+    function currentActor() {
+        var actor = web.users[userId];
+        if (!session.user || session.user._id !== userId || !session.domain || session.domain.id !== domain ||
+            !validGroupTarget(actor, userId, domain) || (!isSuperAdminUser(actor) && (actor.siteadmin & SITERIGHT_LOCKED) !== 0)) return null;
+        return actor;
+    }
+    if (!currentActor()) return groupCustomizationError('forbidden');
+    return metadata ? customizeGroupMeta(command, db, web, domain, currentActor) : customizeDeviceFolders(command, db, web, domain, currentActor);
 }
 
 // v0.9.0 (RC-14.23). CSV cell escape — wraps in quotes and doubles inner
@@ -1888,139 +2089,16 @@ module.exports.remoraCore = function (parent) {
                 });
                 return;
             }
-            case 'groupMetaGet': {
-                // v0.16.0 (#88). Read extended metadata for one user-group.
-                // Any signed-in user may read (not sensitive; UI needs it).
-                var gmgUser = dbGet && dbGet.user;
-                var gmgUgrp = String(command.ugrpId || '');
-                if (!gmgUser || !obj.meshServer || !obj.meshServer.db || !REMORA_UGRP_ID_RE.test(gmgUgrp)) {
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'groupMetaGet',
-                        tag: tag, responseid: responseid,
-                        result: 'error', error: 'invalid-input'
-                    });
-                    return;
-                }
-                obj.meshServer.db.Get(groupMetaDocId(gmgUgrp), function (gmgErr, gmgDocs) {
-                    var meta = (!gmgErr && gmgDocs && gmgDocs.length > 0) ? sanitizeGroupMeta(gmgDocs[0]) : sanitizeGroupMeta(null);
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'groupMetaGet',
-                        tag: tag, responseid: responseid,
-                        result: 'ok', meta: meta
-                    });
-                });
-                return;
-            }
-            case 'groupMetaSet': {
-                // v0.16.0 (#88). Write extended metadata. Gate: super-admin OR a
-                // user with SITERIGHT_USERGROUPS (can manage user groups).
-                var gmsUser = dbGet && dbGet.user;
-                var gmsUgrp = String(command.ugrpId || '');
-                if (!canManageUserGroupsUser(gmsUser) || !obj.meshServer || !obj.meshServer.db) {
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'groupMetaSet',
-                        tag: tag, responseid: responseid,
-                        result: 'error', error: 'forbidden'
-                    });
-                    return;
-                }
-                if (!REMORA_UGRP_ID_RE.test(gmsUgrp)) {
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'groupMetaSet',
-                        tag: tag, responseid: responseid,
-                        result: 'error', error: 'invalid-input'
-                    });
-                    return;
-                }
-                var gmsMeta = sanitizeGroupMeta(command.meta);
-                var gmsDocId = groupMetaDocId(gmsUgrp);
-                obj.meshServer.db.Get(gmsDocId, function (gmsErr, gmsDocs) {
-                    var doc = (!gmsErr && gmsDocs && gmsDocs.length > 0) ? gmsDocs[0] : { _id: gmsDocId, type: 'remoraGroupMeta', ugrpId: gmsUgrp };
-                    doc.owner = gmsMeta.owner;
-                    doc.workEmail = gmsMeta.workEmail;
-                    doc.messengers = gmsMeta.messengers;
-                    doc.notes = gmsMeta.notes;
-                    doc.updatedAt = Date.now();
-                    obj.meshServer.db.Set(doc, function () {
-                        session.send({
-                            action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                            pluginaction: 'groupMetaSet',
-                            tag: tag, responseid: responseid,
-                            result: 'ok', meta: gmsMeta
-                        });
-                    });
-                });
-                return;
-            }
-            case 'deviceFoldersGet': {
-                // v0.16.0 (#90). Read the whole shared folder map (all meshes).
-                // Any signed-in user; client filters to meshes it can see.
-                var dfgUser = dbGet && dbGet.user;
-                if (!dfgUser || !obj.meshServer || !obj.meshServer.db) {
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'deviceFoldersGet',
-                        tag: tag, responseid: responseid,
-                        result: 'ok', meshes: {}
-                    });
-                    return;
-                }
-                obj.meshServer.db.Get(REMORA_DEVICE_FOLDERS_DOC_ID, function (dfgErr, dfgDocs) {
-                    var meshes = (!dfgErr && dfgDocs && dfgDocs.length > 0 && dfgDocs[0].meshes && typeof dfgDocs[0].meshes === 'object') ? dfgDocs[0].meshes : {};
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'deviceFoldersGet',
-                        tag: tag, responseid: responseid,
-                        result: 'ok', meshes: meshes
-                    });
-                });
-                return;
-            }
+            case 'groupMetaGet':
+            case 'groupMetaSet':
+            case 'deviceFoldersGet':
             case 'deviceFoldersSet': {
-                // v0.16.0 (#90). Replace one mesh's folder entry. Gate: super OR a
-                // user who has that mesh in their links (can see/manage it).
-                var dfsUser = dbGet && dbGet.user;
-                var dfsMesh = String(command.meshId || '');
-                if (!dfsUser || !obj.meshServer || !obj.meshServer.db) {
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'deviceFoldersSet',
-                        tag: tag, responseid: responseid,
-                        result: 'error', error: 'no-session'
-                    });
-                    return;
-                }
-                var dfsAllowed = isSuperAdminUser(dfsUser) || (dfsUser.links && dfsUser.links[dfsMesh]);
-                if (!dfsAllowed || !REMORA_MESH_ID_RE.test(dfsMesh)) {
-                    session.send({
-                        action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                        pluginaction: 'deviceFoldersSet',
-                        tag: tag, responseid: responseid,
-                        result: 'error', error: 'forbidden'
-                    });
-                    return;
-                }
-                var dfsEntry = sanitizeFolderEntry(command);
-                obj.meshServer.db.Get(REMORA_DEVICE_FOLDERS_DOC_ID, function (dfsErr, dfsDocs) {
-                    var doc = (!dfsErr && dfsDocs && dfsDocs.length > 0) ? dfsDocs[0] : { _id: REMORA_DEVICE_FOLDERS_DOC_ID, type: 'remoraDeviceFolders' };
-                    if (!doc.meshes || typeof doc.meshes !== 'object') doc.meshes = {};
-                    if (dfsEntry.folders.length === 0 && Object.keys(dfsEntry.assignments).length === 0) {
-                        delete doc.meshes[dfsMesh];
-                    } else {
-                        doc.meshes[dfsMesh] = dfsEntry;
-                    }
-                    obj.meshServer.db.Set(doc, function () {
-                        session.send({
-                            action: 'plugin', plugin: PLUGIN_SHORT_NAME,
-                            pluginaction: 'deviceFoldersSet',
-                            tag: tag, responseid: responseid,
-                            result: 'ok', meshes: doc.meshes
-                        });
-                    });
+                groupCustomization(command, session, obj.meshServer).catch(function () {
+                    return groupCustomizationError('group-state-unavailable');
+                }).then(function (result) {
+                    try {
+                        session.send(Object.assign({ action: 'plugin', plugin: PLUGIN_SHORT_NAME, pluginaction: pluginAction, tag: tag, responseid: responseid }, result));
+                    } catch (_) { }
                 });
                 return;
             }
